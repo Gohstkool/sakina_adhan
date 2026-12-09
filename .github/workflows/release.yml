@@ -1,0 +1,170 @@
+name: Auto Build & Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.1)'
+        required: true
+        default: 'v1.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Ensure platform files exist
+        run: |
+          if [ ! -d windows ]; then
+            flutter create . --no-pub --org com.sakina --project-name sakina_adhan --platforms=android,ios,linux,macos,windows
+          fi
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  build-android:
+    name: Build Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Ensure Android platform files exist
+        run: |
+          if [ ! -f android/build.gradle.kts ] && [ ! -f android/build.gradle ]; then
+            flutter create . --no-pub --org com.sakina --project-name sakina_adhan --platforms=android
+          fi
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - run: cp build/app/outputs/flutter-apk/app-release.apk sakina-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sakina-android
+          path: sakina-android.apk
+
+  build-windows:
+    name: Build Windows Bundle
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Ensure Windows platform files exist
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "windows/CMakeLists.txt")) {
+            flutter create . --no-pub --org com.sakina --project-name sakina_adhan --platforms=windows
+          }
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - name: Archive Windows Release
+        shell: pwsh
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath sakina-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sakina-windows
+          path: sakina-windows.zip
+
+  build-linux:
+    name: Build Linux Bundle
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Ensure Linux platform files exist
+        run: |
+          if [ ! -f linux/CMakeLists.txt ]; then
+            flutter create . --no-pub --org com.sakina --project-name sakina_adhan --platforms=linux
+          fi
+      - run: flutter pub get
+      - run: flutter build linux --release
+      - run: tar -czf sakina-linux.tar.gz -C build/linux/x64/release/bundle .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sakina-linux
+          path: sakina-linux.tar.gz
+
+  build-macos:
+    name: Build macOS Bundle
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Ensure macOS platform files exist
+        run: |
+          if [ ! -d macos/Runner.xcodeproj ]; then
+            flutter create . --no-pub --org com.sakina --project-name sakina_adhan --platforms=macos
+          fi
+      - run: flutter pub get
+      - run: flutter build macos --release
+      - run: ditto -c -k --sequesterRsrc --keepParent build/macos/Build/Products/Release/sakina_adhan.app sakina-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sakina-macos
+          path: sakina-macos.zip
+
+  publish-release:
+    name: Publish GitHub Release & Notify Devices
+    needs: [build-android, build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve Release Tag
+        id: tag_meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag_meta.outputs.tag }}
+          name: "سكينة — إصدار ${{ steps.tag_meta.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            release-assets/sakina-android.apk
+            release-assets/sakina-windows.zip
+            release-assets/sakina-linux.tar.gz
+            release-assets/sakina-macos.zip
+
+      - name: Optional Instant Push Notification Webhook (OneSignal / FCM)
+        if: ${{ secrets.PUSH_NOTIFY_WEBHOOK_URL != '' }}
+        run: |
+          curl -fsSL -X POST "${{ secrets.PUSH_NOTIFY_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${{ secrets.PUSH_NOTIFY_AUTH_TOKEN }}" \
+            -d "{\"event\":\"new_release\",\"tag\":\"${{ steps.tag_meta.outputs.tag }}\",\"repo\":\"${{ github.repository }}\"}"
