@@ -32,10 +32,11 @@ class _FloatingClockWidgetState extends State<FloatingClockWidget> {
       builder: (context, constraints) {
         final maxWidth = constraints.maxWidth;
         final maxHeight = constraints.maxHeight;
-        final currentPos = _position ?? Offset(16, maxHeight > 220 ? 18 : 8);
+        final defaultY = maxHeight > 140 ? maxHeight - 86 : 8.0;
+        final currentPos = _position ?? Offset(16, defaultY);
 
         final clampedX = currentPos.dx.clamp(8.0, (maxWidth - 150).clamp(8.0, maxWidth));
-        final clampedY = currentPos.dy.clamp(8.0, (maxHeight - 100).clamp(8.0, maxHeight));
+        final clampedY = currentPos.dy.clamp(8.0, (maxHeight - 86).clamp(8.0, maxHeight));
 
         final scheme = Theme.of(context).colorScheme;
         final urgent = widget.controller.isUrgentCountdown;
@@ -60,7 +61,7 @@ class _FloatingClockWidgetState extends State<FloatingClockWidget> {
                             (clampedX + details.delta.dx)
                                 .clamp(8.0, (maxWidth - 140).clamp(8.0, maxWidth)),
                             (clampedY + details.delta.dy)
-                                .clamp(8.0, (maxHeight - 90).clamp(8.0, maxHeight)),
+                                .clamp(8.0, (maxHeight - 86).clamp(8.0, maxHeight)),
                           );
                         });
                       },
@@ -105,13 +106,17 @@ class _FloatingClockWidgetState extends State<FloatingClockWidget> {
                               Row(
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
-                                  Text(
-                                    'الصلاة القادمة: ${next.prayer.arabicName}',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelLarge
-                                        ?.copyWith(fontWeight: FontWeight.bold),
+                                  Expanded(
+                                    child: Text(
+                                      'الصلاة القادمة: ${next.prayer.arabicName}',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelLarge
+                                          ?.copyWith(fontWeight: FontWeight.bold),
+                                    ),
                                   ),
+                                  const SizedBox(width: 6),
                                   InkWell(
                                     onTap: () => setState(() => _expanded = false),
                                     child: const Icon(Icons.close, size: 16),

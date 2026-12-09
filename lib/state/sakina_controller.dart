@@ -6,10 +6,14 @@ import '../core/app_config.dart';
 import '../core/prayer_calculator.dart';
 import '../core/storage_service.dart';
 import '../data/adhkar_data.dart';
+import '../data/audio_library_data.dart';
 import '../data/cities_data.dart';
+import '../models/alarm_models.dart';
 import '../models/app_settings.dart';
+import '../models/audio_track.dart';
 import '../models/dhikr_item.dart';
 import '../models/release_info.dart';
+import '../services/audio_service.dart';
 import '../services/floating_overlay_bridge.dart';
 import '../services/update_service.dart';
 
@@ -30,11 +34,13 @@ class SakinaController extends ChangeNotifier {
     StorageService? storage,
     UpdateService? updateService,
     FloatingOverlayBridge? overlayBridge,
+    AudioService? audioService,
     DateTime Function()? nowProvider,
     this.enableTimers = true,
   })  : _storage = storage ?? StorageService(),
         _updateService = updateService ?? UpdateService(),
         _overlayBridge = overlayBridge ?? const FloatingOverlayBridge(),
+        _audioService = audioService ?? AudioService(),
         _nowProvider = nowProvider ?? DateTime.now,
         _settings = AppSettings.defaults(
           defaultGithubOwner: AppConfig.defaultGithubOwner,
@@ -47,6 +53,7 @@ class SakinaController extends ChangeNotifier {
   final StorageService _storage;
   final UpdateService _updateService;
   final FloatingOverlayBridge _overlayBridge;
+  final AudioService _audioService;
   final DateTime Function() _nowProvider;
   final bool enableTimers;
 
@@ -66,9 +73,12 @@ class SakinaController extends ChangeNotifier {
   bool _nativeOverlayActive = false;
 
   ActiveAlertBanner? _activeBanner;
+  String? _playingTrackId;
+  final Set<String> _downloadingTrackIds = {};
+
   int _periodicDhikrIndex = 0;
-  DateTime? _lastPeriodicDhikrAt;
-  String? _lastTriggeredPrayerKey;
+  final Set<String> _firedEventKeys = {};
+  final Map<String, DateTime> _lastDhikrAlarmFiredAt = {};
 
   Timer? _clockTimer;
   Timer? _updateTimer;
@@ -89,6 +99,32 @@ class SakinaController extends ChangeNotifier {
   ActiveAlertBanner? get activeBanner => _activeBanner;
   int get quickTasbihCount => _quickTasbihCount;
   bool get isUrgentCountdown => _nextPrayer.remaining.inMinutes < 10;
+  String? get playingTrackId => _playingTrackId;
+  bool isDownloadingTrack(String id) => _downloadingTrackIds.contains(id);
+
+  /// Full merged Audio Library (built-in/downloadable catalog + user custom tracks).
+  List<AudioTrack> get allAudioTracks {
+    final merged = kDefaultAudioLibrary.map((track) {
+      final savedPath = _settings.downloadedTrackPaths[track.id] ??
+          _audioService.existingLocalPath(track.id);
+      if (savedPath != null) {
+        return track.copyWith(localFilePath: savedPath);
+      }
+      return track;
+    }).toList();
+    merged.addAll(_settings.customAudioTracks);
+    return merged;
+  }
+
+  List<AudioTrack> tracksForCategory(AudioCategory category) =>
+      allAudioTracks.where((t) => t.category == category).toList();
+
+  AudioTrack trackById(String id) {
+    return allAudioTracks.firstWhere(
+      (t) => t.id == id,
+      orElse: () => kDefaultAudioLibrary.first,
+    );
+  }
 
   Future<void> initialize() async {
     _settings = await _storage.loadSettings(_settings);
@@ -180,6 +216,7 @@ class SakinaController extends ChangeNotifier {
   void _onTick() {
     final now = _nowProvider();
     if (now.day != _todaySchedule.date.day) {
+      _firedEventKeys.clear();
       _recalculateSchedule();
     } else {
       _nextPrayer = PrayerCalculator.nextPrayer(
@@ -190,8 +227,7 @@ class SakinaController extends ChangeNotifier {
       );
     }
 
-    _checkPrayerAlerts(now);
-    _checkPeriodicDhikr(now);
+    evaluateAlarmsAt(now);
 
     if (_nativeOverlayActive) {
       unawaited(
@@ -207,57 +243,213 @@ class SakinaController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _checkPrayerAlerts(DateTime now) {
+  /// Evaluates all 3 independent alarm engines at [now] (exposed for deterministic unit tests).
+  void evaluateAlarmsAt(DateTime now) {
     if (_settings.globalMuted) return;
+
+    // --- ENGINE 1: Separate Adhan Entry Alarm (per prayer) ---
     for (final entry in _todaySchedule.obligatoryEntries) {
-      final mode = _settings.alertModes[entry.id] ?? PrayerAlertMode.fullAdhan;
-      if (mode == PrayerAlertMode.silent) continue;
+      final cfg = _settings.adhanConfigs[entry.id];
+      if (cfg == null || !cfg.enabled) continue;
 
       final diffSec = now.difference(entry.time).inSeconds;
-      final exactKey = '${entry.time.toIso8601String()}_adhan';
-      if (diffSec >= 0 && diffSec <= 2 && _lastTriggeredPrayerKey != exactKey) {
-        _lastTriggeredPrayerKey = exactKey;
+      final adhanKey = '${entry.time.toIso8601String()}_adhan_${entry.id.name}';
+      if (diffSec >= 0 && diffSec <= 2 && !_firedEventKeys.contains(adhanKey)) {
+        _firedEventKeys.add(adhanKey);
+        final track = trackById(cfg.audioId);
+        unawaited(playTrack(track, volume: cfg.volume));
         showAlertBanner(
-          title: 'حان الآن موعد صلاة ${entry.id.arabicName}',
-          message: mode == PrayerAlertMode.fullAdhan
-              ? 'حيّ على الصلاة — حيّ على الفلاح'
-              : 'تنبيه خفيف بدخول وقت صلاة ${entry.id.arabicName}',
+          title: 'دخول وقت صلاة ${entry.id.arabicName} — ${track.titleAr}',
+          message: 'حيّ على الصلاة — حيّ على الفلاح',
           isPrayerAlert: true,
         );
       }
 
-      if (_settings.preAdhanMinutes > 0) {
+      if (cfg.preAdhanEnabled && cfg.preAdhanMinutes > 0) {
         final preTime =
-            entry.time.subtract(Duration(minutes: _settings.preAdhanMinutes));
+            entry.time.subtract(Duration(minutes: cfg.preAdhanMinutes));
         final preDiff = now.difference(preTime).inSeconds;
-        final preKey = '${entry.time.toIso8601String()}_pre';
-        if (preDiff >= 0 && preDiff <= 2 && _lastTriggeredPrayerKey != preKey) {
-          _lastTriggeredPrayerKey = preKey;
+        final preKey = '${entry.time.toIso8601String()}_preadhan_${entry.id.name}';
+        if (preDiff >= 0 && preDiff <= 2 && !_firedEventKeys.contains(preKey)) {
+          _firedEventKeys.add(preKey);
+          final track = trackById(cfg.preAdhanAudioId);
+          unawaited(playTrack(track, volume: cfg.volume));
           showAlertBanner(
-            title: 'قرب موعد صلاة ${entry.id.arabicName}',
-            message:
-                'متبقي ${_settings.preAdhanMinutes} دقائق على الأذان — استعد للوضوء',
+            title: 'تنبيه قبل أذان ${entry.id.arabicName}',
+            message: 'متبقي ${cfg.preAdhanMinutes} دقائق على الأذان — استعد للصلاة',
             isPrayerAlert: true,
           );
         }
       }
     }
+
+    // --- ENGINE 2: Independent Prayer-Time Audio Adhkar Reminders ---
+    for (final reminder in _settings.prayerTimeReminders) {
+      if (!reminder.enabled) continue;
+      for (final entry in _todaySchedule.obligatoryEntries) {
+        if (!reminder.prayers.contains(entry.id)) continue;
+        final targetTime = reminder.relation == PrayerOffsetRelation.beforeAdhan
+            ? entry.time.subtract(Duration(minutes: reminder.offsetMinutes))
+            : entry.time.add(Duration(minutes: reminder.offsetMinutes));
+        final diffSec = now.difference(targetTime).inSeconds;
+        final key =
+            '${entry.time.toIso8601String()}_ptr_${reminder.id}_${entry.id.name}';
+        if (diffSec >= 0 && diffSec <= 2 && !_firedEventKeys.contains(key)) {
+          _firedEventKeys.add(key);
+          final track = trackById(reminder.audioId);
+          unawaited(playTrack(track, volume: reminder.volume));
+          showAlertBanner(
+            title: '${reminder.titleAr} (${entry.id.arabicName})',
+            message: reminder.dhikrText,
+            isPrayerAlert: true,
+          );
+        }
+      }
+    }
+
+    // --- ENGINE 3: Multiple Custom Repeating & Scheduled Dhikr Audio Alarms ---
+    for (final alarm in _settings.dhikrAudioAlarms) {
+      if (!alarm.enabled) continue;
+      final lastFired = _lastDhikrAlarmFiredAt[alarm.id];
+      if (alarm.matchesTime(now, lastFired)) {
+        _lastDhikrAlarmFiredAt[alarm.id] = now;
+        final track = trackById(alarm.audioId);
+        unawaited(playTrack(track, volume: alarm.volume));
+        showAlertBanner(
+          title: alarm.titleAr,
+          message: alarm.dhikrText,
+          isPrayerAlert: false,
+        );
+      }
+    }
   }
 
-  void _checkPeriodicDhikr(DateTime now) {
-    if (!_settings.periodicDhikrEnabled) return;
-    _lastPeriodicDhikrAt ??= now;
-    final elapsed = now.difference(_lastPeriodicDhikrAt!);
-    if (elapsed.inMinutes >= _settings.periodicDhikrIntervalMinutes) {
-      _lastPeriodicDhikrAt = now;
-      triggerGentleDhikrNow();
+  // --- Audio Playback & Library Management ---
+  Future<void> playTrack(AudioTrack track, {double volume = 1.0}) async {
+    _playingTrackId = track.id;
+    notifyListeners();
+    await _audioService.playTrack(track, volume: volume);
+  }
+
+  Future<void> stopAudio() async {
+    _playingTrackId = null;
+    await _audioService.stop();
+    notifyListeners();
+  }
+
+  Future<bool> downloadAudioTrack(AudioTrack track) async {
+    if (_downloadingTrackIds.contains(track.id)) return false;
+    _downloadingTrackIds.add(track.id);
+    notifyListeners();
+    try {
+      final path = await _audioService.downloadTrack(track);
+      if (path != null) {
+        final nextMap = Map<String, String>.from(_settings.downloadedTrackPaths)
+          ..[track.id] = path;
+        await _updateSettings(_settings.copyWith(downloadedTrackPaths: nextMap));
+        return true;
+      }
+      return false;
+    } finally {
+      _downloadingTrackIds.remove(track.id);
+      notifyListeners();
     }
+  }
+
+  Future<AudioTrack?> importCustomAudioTrack({
+    required AudioCategory category,
+  }) async {
+    final picked = await _audioService.pickCustomAudioFile();
+    if (picked == null) return null;
+    final track = AudioTrack(
+      id: 'custom_${DateTime.now().millisecondsSinceEpoch}',
+      titleAr: picked.name,
+      subtitleAr: 'ملف صوتي مضاف من جهازك',
+      category: category,
+      localFilePath: picked.path,
+      isUserCustom: true,
+      builtInToneKey: category == AudioCategory.adhan ? 'adhan_chime' : 'gentle',
+    );
+    final updated = List<AudioTrack>.from(_settings.customAudioTracks)..add(track);
+    await _updateSettings(_settings.copyWith(customAudioTracks: updated));
+    return track;
+  }
+
+  Future<void> addCustomAudioPath({
+    required String titleAr,
+    required String localPath,
+    required AudioCategory category,
+  }) async {
+    final track = AudioTrack(
+      id: 'custom_${DateTime.now().millisecondsSinceEpoch}',
+      titleAr: titleAr.trim(),
+      subtitleAr: 'ملف صوتي محلي مضاف من جهازك',
+      category: category,
+      localFilePath: localPath.trim(),
+      isUserCustom: true,
+      builtInToneKey: category == AudioCategory.adhan ? 'adhan_chime' : 'gentle',
+    );
+    final updated = List<AudioTrack>.from(_settings.customAudioTracks)..add(track);
+    await _updateSettings(_settings.copyWith(customAudioTracks: updated));
+  }
+
+  Future<void> deleteCustomAudioTrack(String trackId) async {
+    final updated = _settings.customAudioTracks
+        .where((t) => t.id != trackId)
+        .toList();
+    await _updateSettings(_settings.copyWith(customAudioTracks: updated));
+  }
+
+  // --- Engine 1 Mutations: Adhan Entry Alarms ---
+  Future<void> updatePrayerAdhanConfig(
+    PrayerId prayer,
+    PrayerAdhanConfig config,
+  ) async {
+    final nextMap = Map<PrayerId, PrayerAdhanConfig>.from(_settings.adhanConfigs)
+      ..[prayer] = config;
+    await _updateSettings(_settings.copyWith(adhanConfigs: nextMap));
+  }
+
+  // --- Engine 2 Mutations: Prayer-Time Audio Adhkar ---
+  Future<void> upsertPrayerTimeReminder(PrayerTimeAudioReminder reminder) async {
+    final list = List<PrayerTimeAudioReminder>.from(_settings.prayerTimeReminders);
+    final idx = list.indexWhere((r) => r.id == reminder.id);
+    if (idx >= 0) {
+      list[idx] = reminder;
+    } else {
+      list.add(reminder);
+    }
+    await _updateSettings(_settings.copyWith(prayerTimeReminders: list));
+  }
+
+  Future<void> deletePrayerTimeReminder(String id) async {
+    final list =
+        _settings.prayerTimeReminders.where((r) => r.id != id).toList();
+    await _updateSettings(_settings.copyWith(prayerTimeReminders: list));
+  }
+
+  // --- Engine 3 Mutations: Custom Repeating Dhikr Audio Alarms ---
+  Future<void> upsertDhikrAudioAlarm(DhikrAudioAlarm alarm) async {
+    final list = List<DhikrAudioAlarm>.from(_settings.dhikrAudioAlarms);
+    final idx = list.indexWhere((a) => a.id == alarm.id);
+    if (idx >= 0) {
+      list[idx] = alarm;
+    } else {
+      list.add(alarm);
+    }
+    await _updateSettings(_settings.copyWith(dhikrAudioAlarms: list));
+  }
+
+  Future<void> deleteDhikrAudioAlarm(String id) async {
+    final list = _settings.dhikrAudioAlarms.where((a) => a.id != id).toList();
+    await _updateSettings(_settings.copyWith(dhikrAudioAlarms: list));
   }
 
   void triggerGentleDhikrNow() {
     final text =
         kPeriodicGentleAdhkar[_periodicDhikrIndex % kPeriodicGentleAdhkar.length];
     _periodicDhikrIndex++;
+    unawaited(playTrack(trackById('dhikr_salawat'), volume: 0.8));
     showAlertBanner(
       title: 'تذكير لطيف بالأذكار',
       message: text,
@@ -286,7 +478,7 @@ class SakinaController extends ChangeNotifier {
     notifyListeners();
   }
 
-  // --- Settings Mutations ---
+  // --- General Settings Mutations ---
   Future<void> _updateSettings(AppSettings updated) async {
     _settings = updated;
     _recalculateSchedule();
@@ -312,9 +504,16 @@ class SakinaController extends ChangeNotifier {
 
   Future<void> cyclePrayerAlertMode(PrayerId prayer) async {
     final current = _settings.alertModes[prayer] ?? PrayerAlertMode.fullAdhan;
+    final nextMode = current.next;
     final nextMap = Map<PrayerId, PrayerAlertMode>.from(_settings.alertModes)
-      ..[prayer] = current.next;
-    await _updateSettings(_settings.copyWith(alertModes: nextMap));
+      ..[prayer] = nextMode;
+    final adhanCfg = _settings.adhanConfigs[prayer] ??
+        defaultAdhanConfigs()[PrayerId.dhuhr]!;
+    final nextAdhan = Map<PrayerId, PrayerAdhanConfig>.from(_settings.adhanConfigs)
+      ..[prayer] = adhanCfg.copyWith(enabled: nextMode != PrayerAlertMode.silent);
+    await _updateSettings(
+      _settings.copyWith(alertModes: nextMap, adhanConfigs: nextAdhan),
+    );
   }
 
   Future<void> setPreAdhanMinutes(int minutes) =>
@@ -402,13 +601,12 @@ class SakinaController extends ChangeNotifier {
     return result;
   }
 
-  /// Allows testing the update notification UI offline before connecting a repo.
   void simulateUpdateNotification() {
     final mockRelease = ReleaseInfo(
-      tagName: 'v1.1.0',
-      version: '1.1.0',
-      title: 'تحديث سكينة v1.1.0',
-      notes: '• تحسين دقة الزر العائم\n• إضافة أذكار جديدة\n• تحسين سرعة التشغيل',
+      tagName: 'v2.1.0',
+      version: '2.1.0',
+      title: 'تحديث سكينة v2.1.0',
+      notes: '• أصوات مؤذنين جديدة\n• تحسين جدول منبهات الأذكار الصوتية',
       htmlUrl:
           'https://github.com/${_settings.githubOwner}/${_settings.githubRepo}/releases/latest',
       publishedAt: _nowProvider(),
@@ -419,9 +617,10 @@ class SakinaController extends ChangeNotifier {
           sizeBytes: 18 * 1024 * 1024,
         ),
         ReleaseAsset(
-          name: 'sakina-windows.zip',
-          downloadUrl: 'https://github.com/example/releases/sakina-windows.zip',
-          sizeBytes: 14 * 1024 * 1024,
+          name: 'sakina-windows-32bit.exe',
+          downloadUrl:
+              'https://github.com/example/releases/sakina-windows-32bit.exe',
+          sizeBytes: 60 * 1024,
         ),
       ],
     );
@@ -445,6 +644,7 @@ class SakinaController extends ChangeNotifier {
     _clockTimer?.cancel();
     _updateTimer?.cancel();
     _bannerDismissTimer?.cancel();
+    _audioService.dispose();
     _updateService.dispose();
     super.dispose();
   }

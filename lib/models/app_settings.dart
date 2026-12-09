@@ -1,3 +1,7 @@
+import '../data/audio_library_data.dart';
+import 'alarm_models.dart';
+import 'audio_track.dart';
+
 enum PrayerId {
   fajr,
   sunrise,
@@ -157,6 +161,11 @@ class AppSettings {
     required this.autoCheckUpdates,
     required this.githubOwner,
     required this.githubRepo,
+    required this.adhanConfigs,
+    required this.prayerTimeReminders,
+    required this.dhikrAudioAlarms,
+    required this.customAudioTracks,
+    required this.downloadedTrackPaths,
   });
 
   final String cityId;
@@ -174,6 +183,21 @@ class AppSettings {
   final bool autoCheckUpdates;
   final String githubOwner;
   final String githubRepo;
+
+  /// Engine 1: Per-prayer Adhan entry alarm settings (separate from prayer adhkar).
+  final Map<PrayerId, PrayerAdhanConfig> adhanConfigs;
+
+  /// Engine 2: Separate Prayer-Time Audio Adhkar reminders (before/after selected prayers).
+  final List<PrayerTimeAudioReminder> prayerTimeReminders;
+
+  /// Engine 3: Unlimited custom repeating & scheduled Dhikr Audio Alarms.
+  final List<DhikrAudioAlarm> dhikrAudioAlarms;
+
+  /// User-imported custom MP3/WAV tracks from device.
+  final List<AudioTrack> customAudioTracks;
+
+  /// Map of library track ID -> local downloaded file path.
+  final Map<String, String> downloadedTrackPaths;
 
   factory AppSettings.defaults({
     required String defaultGithubOwner,
@@ -201,6 +225,11 @@ class AppSettings {
       autoCheckUpdates: true,
       githubOwner: defaultGithubOwner,
       githubRepo: defaultGithubRepo,
+      adhanConfigs: defaultAdhanConfigs(),
+      prayerTimeReminders: defaultPrayerTimeReminders(),
+      dhikrAudioAlarms: defaultDhikrAudioAlarms(),
+      customAudioTracks: const [],
+      downloadedTrackPaths: const {},
     );
   }
 
@@ -220,6 +249,11 @@ class AppSettings {
     bool? autoCheckUpdates,
     String? githubOwner,
     String? githubRepo,
+    Map<PrayerId, PrayerAdhanConfig>? adhanConfigs,
+    List<PrayerTimeAudioReminder>? prayerTimeReminders,
+    List<DhikrAudioAlarm>? dhikrAudioAlarms,
+    List<AudioTrack>? customAudioTracks,
+    Map<String, String>? downloadedTrackPaths,
   }) {
     return AppSettings(
       cityId: cityId ?? this.cityId,
@@ -238,6 +272,11 @@ class AppSettings {
       autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
       githubOwner: githubOwner ?? this.githubOwner,
       githubRepo: githubRepo ?? this.githubRepo,
+      adhanConfigs: adhanConfigs ?? this.adhanConfigs,
+      prayerTimeReminders: prayerTimeReminders ?? this.prayerTimeReminders,
+      dhikrAudioAlarms: dhikrAudioAlarms ?? this.dhikrAudioAlarms,
+      customAudioTracks: customAudioTracks ?? this.customAudioTracks,
+      downloadedTrackPaths: downloadedTrackPaths ?? this.downloadedTrackPaths,
     );
   }
 
@@ -260,6 +299,14 @@ class AppSettings {
       'autoCheckUpdates': autoCheckUpdates,
       'githubOwner': githubOwner,
       'githubRepo': githubRepo,
+      'adhanConfigs': {
+        for (final e in adhanConfigs.entries) e.key.name: e.value.toJson(),
+      },
+      'prayerTimeReminders':
+          prayerTimeReminders.map((r) => r.toJson()).toList(),
+      'dhikrAudioAlarms': dhikrAudioAlarms.map((a) => a.toJson()).toList(),
+      'customAudioTracks': customAudioTracks.map((t) => t.toJson()).toList(),
+      'downloadedTrackPaths': downloadedTrackPaths,
     };
   }
 
@@ -279,6 +326,59 @@ class AppSettings {
             .firstOrNull;
         if (prayer != null && mode != null) {
           parsedModes[prayer] = mode;
+        }
+      }
+    }
+
+    final parsedAdhan =
+        Map<PrayerId, PrayerAdhanConfig>.from(fallback.adhanConfigs);
+    final rawAdhan = json['adhanConfigs'];
+    if (rawAdhan is Map) {
+      for (final entry in rawAdhan.entries) {
+        final prayer = PrayerId.values
+            .where((p) => p.name == entry.key)
+            .firstOrNull;
+        if (prayer != null && entry.value is Map<String, dynamic>) {
+          final fb = fallback.adhanConfigs[prayer] ??
+              defaultAdhanConfigs()[PrayerId.dhuhr]!;
+          parsedAdhan[prayer] = PrayerAdhanConfig.fromJson(
+            entry.value as Map<String, dynamic>,
+            fallback: fb,
+          );
+        }
+      }
+    }
+
+    List<PrayerTimeAudioReminder> parsedPrayerReminders =
+        fallback.prayerTimeReminders;
+    if (json['prayerTimeReminders'] is List) {
+      parsedPrayerReminders = (json['prayerTimeReminders'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(PrayerTimeAudioReminder.fromJson)
+          .toList();
+    }
+
+    List<DhikrAudioAlarm> parsedDhikrAlarms = fallback.dhikrAudioAlarms;
+    if (json['dhikrAudioAlarms'] is List) {
+      parsedDhikrAlarms = (json['dhikrAudioAlarms'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(DhikrAudioAlarm.fromJson)
+          .toList();
+    }
+
+    List<AudioTrack> parsedCustomTracks = fallback.customAudioTracks;
+    if (json['customAudioTracks'] is List) {
+      parsedCustomTracks = (json['customAudioTracks'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(AudioTrack.fromJson)
+          .toList();
+    }
+
+    final parsedDownloads = <String, String>{};
+    if (json['downloadedTrackPaths'] is Map) {
+      for (final e in (json['downloadedTrackPaths'] as Map).entries) {
+        if (e.key is String && e.value is String) {
+          parsedDownloads[e.key as String] = e.value as String;
         }
       }
     }
@@ -322,12 +422,19 @@ class AppSettings {
       autoCheckUpdates: json['autoCheckUpdates'] is bool
           ? json['autoCheckUpdates'] as bool
           : fallback.autoCheckUpdates,
-      githubOwner: json['githubOwner'] is String && (json['githubOwner'] as String).isNotEmpty
+      githubOwner: json['githubOwner'] is String &&
+              (json['githubOwner'] as String).isNotEmpty
           ? json['githubOwner'] as String
           : fallback.githubOwner,
-      githubRepo: json['githubRepo'] is String && (json['githubRepo'] as String).isNotEmpty
+      githubRepo: json['githubRepo'] is String &&
+              (json['githubRepo'] as String).isNotEmpty
           ? json['githubRepo'] as String
           : fallback.githubRepo,
+      adhanConfigs: parsedAdhan,
+      prayerTimeReminders: parsedPrayerReminders,
+      dhikrAudioAlarms: parsedDhikrAlarms,
+      customAudioTracks: parsedCustomTracks,
+      downloadedTrackPaths: parsedDownloads,
     );
   }
 }

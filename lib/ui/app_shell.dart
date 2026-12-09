@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import '../core/app_config.dart';
 import '../state/sakina_controller.dart';
 import 'screens/adhkar_screen.dart';
+import 'screens/audio_alarms_screen.dart';
+import 'screens/audio_library_screen.dart';
 import 'screens/prayers_screen.dart';
 import 'screens/settings_screen.dart';
 import 'widgets/floating_clock_widget.dart';
@@ -28,6 +30,8 @@ class _AppShellState extends State<AppShell> {
     final isWide = MediaQuery.sizeOf(context).width >= 720;
     final pages = [
       PrayersScreen(controller: widget.controller),
+      AudioAlarmsScreen(controller: widget.controller),
+      AudioLibraryScreen(controller: widget.controller),
       AdhkarScreen(controller: widget.controller),
       SettingsScreen(controller: widget.controller),
     ];
@@ -50,6 +54,7 @@ class _AppShellState extends State<AppShell> {
                   child: _AlertToastCard(
                     banner: widget.controller.activeBanner!,
                     onDismiss: widget.controller.dismissAlertBanner,
+                    onStopAudio: widget.controller.stopAudio,
                   ),
                 ),
             ],
@@ -69,6 +74,12 @@ class _AppShellState extends State<AppShell> {
           ],
         ),
         actions: [
+          if (widget.controller.playingTrackId != null)
+            IconButton(
+              onPressed: widget.controller.stopAudio,
+              icon: const Icon(Icons.stop_circle_outlined),
+              tooltip: 'إيقاف الصوت الحالي',
+            ),
           IconButton(
             onPressed: widget.controller.toggleDarkMode,
             icon: Icon(
@@ -93,6 +104,16 @@ class _AppShellState extends State<AppShell> {
                       icon: Icon(Icons.mosque_outlined),
                       selectedIcon: Icon(Icons.mosque),
                       label: Text('المواقيت'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.alarm_outlined),
+                      selectedIcon: Icon(Icons.alarm),
+                      label: Text('المنبهات'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.library_music_outlined),
+                      selectedIcon: Icon(Icons.library_music),
+                      label: Text('الصوتيات'),
                     ),
                     NavigationRailDestination(
                       icon: Icon(Icons.menu_book_outlined),
@@ -124,6 +145,16 @@ class _AppShellState extends State<AppShell> {
                   label: 'المواقيت',
                 ),
                 NavigationDestination(
+                  icon: Icon(Icons.alarm_outlined),
+                  selectedIcon: Icon(Icons.alarm),
+                  label: 'المنبهات',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.library_music_outlined),
+                  selectedIcon: Icon(Icons.library_music),
+                  label: 'الصوتيات',
+                ),
+                NavigationDestination(
                   icon: Icon(Icons.menu_book_outlined),
                   selectedIcon: Icon(Icons.menu_book),
                   label: 'الأذكار',
@@ -143,10 +174,12 @@ class _AlertToastCard extends StatelessWidget {
   const _AlertToastCard({
     required this.banner,
     required this.onDismiss,
+    required this.onStopAudio,
   });
 
   final ActiveAlertBanner banner;
   final VoidCallback onDismiss;
+  final VoidCallback onStopAudio;
 
   @override
   Widget build(BuildContext context) {
@@ -193,6 +226,14 @@ class _AlertToastCard extends StatelessWidget {
                   ),
                 ],
               ),
+            ),
+            IconButton(
+              onPressed: () {
+                onStopAudio();
+                onDismiss();
+              },
+              icon: const Icon(Icons.stop_circle_outlined, size: 20),
+              tooltip: 'إيقاف الصوت',
             ),
             IconButton(
               onPressed: onDismiss,

@@ -1,7 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/prayer_calculator.dart';
+import '../../data/audio_library_data.dart';
+import '../../models/alarm_models.dart';
 import '../../models/app_settings.dart';
+import '../../models/audio_track.dart';
 import '../../state/sakina_controller.dart';
 
 class PrayersScreen extends StatelessWidget {
@@ -74,7 +77,9 @@ class PrayersScreen extends StatelessWidget {
                           : Icons.notifications_active,
                       size: 16,
                     ),
-                    label: Text(settings.globalMuted ? 'مكتوم مؤقتاً' : 'الأذان مفعل'),
+                    label: Text(
+                      settings.globalMuted ? 'مكتوم مؤقتاً' : 'الأذان مفعل',
+                    ),
                   ),
                 ],
               ),
@@ -156,7 +161,7 @@ class PrayersScreen extends StatelessWidget {
               child: OutlinedButton.icon(
                 onPressed: controller.triggerGentleDhikrNow,
                 icon: const Icon(Icons.auto_awesome, size: 18),
-                label: const Text('ذكر سريع الآن'),
+                label: const Text('ذكر صوتي الآن'),
               ),
             ),
             const SizedBox(width: 10),
@@ -182,7 +187,7 @@ class PrayersScreen extends StatelessWidget {
 
         const SizedBox(height: 18),
         Text(
-          'مواقيت اليوم (${settings.calculationMethod.arabicName})',
+          'منبه دخول الأذان لكل صلاة (منفصل عن أذكار الصلاة)',
           style: Theme.of(context)
               .textTheme
               .titleSmall
@@ -190,11 +195,12 @@ class PrayersScreen extends StatelessWidget {
         ),
         const SizedBox(height: 10),
 
-        // Prayer Time Rows
+        // Prayer Time Rows with Independent Adhan Voice Selection
         ...schedule.allEntries.map((entry) {
           final isNext = entry.id == next.prayer && entry.id.isObligatory;
-          final alertMode =
-              settings.alertModes[entry.id] ?? PrayerAlertMode.fullAdhan;
+          final cfg = settings.adhanConfigs[entry.id] ??
+              defaultAdhanConfigs()[PrayerId.dhuhr]!;
+          final track = controller.trackById(cfg.audioId);
 
           return Card(
             elevation: isNext ? 2 : 0,
@@ -211,7 +217,7 @@ class PrayersScreen extends StatelessWidget {
                 : scheme.surfaceContainerLow,
             child: ListTile(
               contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
               leading: Icon(
                 _iconForPrayer(entry.id),
                 color: isNext ? scheme.primary : scheme.onSurfaceVariant,
@@ -222,12 +228,19 @@ class PrayersScreen extends StatelessWidget {
                   fontWeight: isNext ? FontWeight.bold : FontWeight.w600,
                 ),
               ),
-              subtitle: isNext
+              subtitle: entry.id.isObligatory
                   ? Text(
-                      'الصلاة القادمة',
-                      style: TextStyle(color: scheme.primary, fontSize: 12),
+                      cfg.enabled
+                          ? '${track.titleAr}${cfg.preAdhanEnabled ? " • قبلها بـ ${cfg.preAdhanMinutes}د" : ""}'
+                          : 'منبه الأذان متوقف لهذه الصلاة',
+                      style: TextStyle(
+                        color: isNext
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
                     )
-                  : null,
+                  : const Text('وقت الشروق', style: TextStyle(fontSize: 12)),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -239,19 +252,15 @@ class PrayersScreen extends StatelessWidget {
                         ),
                   ),
                   if (entry.id.isObligatory) ...[
-                    const SizedBox(width: 10),
-                    ActionChip(
+                    const SizedBox(width: 6),
+                    IconButton(
                       onPressed: () =>
-                          controller.cyclePrayerAlertMode(entry.id),
-                      avatar: Icon(
-                        _iconForAlertMode(alertMode),
-                        size: 16,
+                          _openPrayerAdhanDialog(context, entry.id, cfg),
+                      icon: Icon(
+                        cfg.enabled ? Icons.volume_up : Icons.volume_off,
+                        color: cfg.enabled ? scheme.primary : scheme.outline,
                       ),
-                      label: Text(
-                        alertMode.arabicLabel,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      visualDensity: VisualDensity.compact,
+                      tooltip: 'تخصيص صوت أذان ${entry.id.arabicName}',
                     ),
                   ],
                 ],
@@ -260,6 +269,161 @@ class PrayersScreen extends StatelessWidget {
           );
         }),
       ],
+    );
+  }
+
+  void _openPrayerAdhanDialog(
+    BuildContext context,
+    PrayerId prayer,
+    PrayerAdhanConfig current,
+  ) {
+    final adhanTracks = controller.tracksForCategory(AudioCategory.adhan);
+    final preTracks = controller.allAudioTracks
+        .where((t) => t.category != AudioCategory.adhan)
+        .toList();
+
+    var enabled = current.enabled;
+    var audioId = adhanTracks.any((t) => t.id == current.audioId)
+        ? current.audioId
+        : adhanTracks.first.id;
+    var preEnabled = current.preAdhanEnabled;
+    var preMinutes = current.preAdhanMinutes;
+    var preAudioId = preTracks.any((t) => t.id == current.preAdhanAudioId)
+        ? current.preAdhanAudioId
+        : preTracks.first.id;
+    var volume = current.volume;
+
+    showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            return Directionality(
+              textDirection: TextDirection.rtl,
+              child: AlertDialog(
+                title: Text('تخصيص أذان صلاة ${prayer.arabicName}'),
+                content: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('تفعيل منبه دخول الأذان'),
+                        value: enabled,
+                        onChanged: (v) => setModalState(() => enabled = v),
+                      ),
+                      const SizedBox(height: 8),
+                      DropdownButtonFormField<String>(
+                        initialValue: audioId,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'صوت المؤذن لهذه الصلاة',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: adhanTracks
+                            .map((t) => DropdownMenuItem(
+                                  value: t.id,
+                                  child: Text(
+                                    t.titleAr,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ))
+                            .toList(),
+                        onChanged: (v) {
+                          if (v != null) setModalState(() => audioId = v);
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        onPressed: () => controller.playTrack(
+                          controller.trackById(audioId),
+                          volume: volume,
+                        ),
+                        icon: const Icon(Icons.play_arrow, size: 18),
+                        label: const Text('تجربة صوت الأذان المختار'),
+                      ),
+                      const SizedBox(height: 10),
+                      Text('مستوى الصوت: ${(volume * 100).round()}%'),
+                      Slider(
+                        value: volume,
+                        min: 0.2,
+                        max: 1.0,
+                        onChanged: (v) => setModalState(() => volume = v),
+                      ),
+                      const Divider(),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('تنبيه مستقل قبل الأذان'),
+                        value: preEnabled,
+                        onChanged: (v) => setModalState(() => preEnabled = v),
+                      ),
+                      if (preEnabled) ...[
+                        Text('قبل الأذان بـ $preMinutes دقيقة'),
+                        Slider(
+                          value: preMinutes.toDouble(),
+                          min: 3,
+                          max: 30,
+                          divisions: 27,
+                          onChanged: (v) =>
+                              setModalState(() => preMinutes = v.round()),
+                        ),
+                        DropdownButtonFormField<String>(
+                          initialValue: preAudioId,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'صوت التنبيه قبل الأذان',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: preTracks
+                              .map((t) => DropdownMenuItem(
+                                    value: t.id,
+                                    child: Text(
+                                      t.titleAr,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ))
+                              .toList(),
+                          onChanged: (v) {
+                            if (v != null) setModalState(() => preAudioId = v);
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () {
+                      controller.stopAudio();
+                      Navigator.of(dialogCtx).pop();
+                    },
+                    child: const Text('إلغاء'),
+                  ),
+                  FilledButton(
+                    onPressed: () {
+                      controller.stopAudio();
+                      controller.updatePrayerAdhanConfig(
+                        prayer,
+                        current.copyWith(
+                          enabled: enabled,
+                          audioId: audioId,
+                          volume: volume,
+                          preAdhanEnabled: preEnabled,
+                          preAdhanMinutes: preMinutes,
+                          preAdhanAudioId: preAudioId,
+                        ),
+                      );
+                      Navigator.of(dialogCtx).pop();
+                    },
+                    child: const Text('حفظ'),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -277,17 +441,6 @@ class PrayersScreen extends StatelessWidget {
         return Icons.brightness_6_outlined;
       case PrayerId.isha:
         return Icons.dark_mode_outlined;
-    }
-  }
-
-  IconData _iconForAlertMode(PrayerAlertMode mode) {
-    switch (mode) {
-      case PrayerAlertMode.fullAdhan:
-        return Icons.volume_up;
-      case PrayerAlertMode.gentleTone:
-        return Icons.notifications_none;
-      case PrayerAlertMode.silent:
-        return Icons.volume_off;
     }
   }
 }

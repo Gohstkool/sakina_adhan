@@ -6,7 +6,7 @@ class AppConfig {
   static const String appSubtitle = 'منبه الأذان والأذكار';
 
   /// Keep in sync with pubspec.yaml `version` (semantic version without build number).
-  static const String currentVersion = '1.0.1';
+  static const String currentVersion = '2.0.0';
 
   /// Default GitHub repository used for automatic update checks via GitHub Releases.
   /// Users can also override this inside Settings to point to their own fork/repo.
