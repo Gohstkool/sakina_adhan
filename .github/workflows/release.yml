@@ -161,10 +161,3 @@ jobs:
             release-assets/sakina-linux.tar.gz
             release-assets/sakina-macos.zip
 
-      - name: Optional Instant Push Notification Webhook (OneSignal / FCM)
-        if: ${{ secrets.PUSH_NOTIFY_WEBHOOK_URL != '' }}
-        run: |
-          curl -fsSL -X POST "${{ secrets.PUSH_NOTIFY_WEBHOOK_URL }}" \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer ${{ secrets.PUSH_NOTIFY_AUTH_TOKEN }}" \
-            -d "{\"event\":\"new_release\",\"tag\":\"${{ steps.tag_meta.outputs.tag }}\",\"repo\":\"${{ github.repository }}\"}"
